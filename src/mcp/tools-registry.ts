@@ -158,6 +158,14 @@ export const CORE_TOOLS: McpToolDef[] = [
           items: { type: "string" },
           description: "Ids of the observations this memory was derived from",
         },
+        supersedesMemoryId: {
+          type: "string",
+          description: "Correct this exact current memory in the same project and agent scope. Preserves the old version and removes it from current recall, regardless of wording similarity.",
+        },
+        idempotencyKey: {
+          type: "string",
+          description: "Stable source admission key (up to 200 characters). Replays return the existing version without duplicate admission or renewing its TTL; a changed content/type/target with the same key is rejected.",
+        },
         project: {
           type: "string",
           description:

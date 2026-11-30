@@ -3,6 +3,8 @@ export interface RememberFields {
   files: string[];
   ttlDays?: number;
   sourceObservationIds?: string[];
+  supersedesMemoryId?: string;
+  idempotencyKey?: string;
 }
 
 const MAX_DATE_MS = 8.64e15;
@@ -34,6 +36,10 @@ function isStringListInput(value: unknown): boolean {
 }
 
 export function rememberFieldsError(args: Record<string, unknown>): string | undefined {
+  if (args.idempotencyKey !== undefined && (typeof args.idempotencyKey !== "string" || !args.idempotencyKey.trim() || args.idempotencyKey.length > 200)) return "idempotencyKey must be a non-empty string of at most 200 characters";
+  if (args.supersedesMemoryId !== undefined && (typeof args.supersedesMemoryId !== "string" || !args.supersedesMemoryId.trim())) {
+    return "supersedesMemoryId must be a non-empty memory id";
+  }
   for (const field of ["concepts", "files"] as const) {
     if (!isStringListInput(args[field])) return `${field} must be a comma-separated string or an array of strings`;
   }
@@ -58,5 +64,7 @@ export function normalizeRememberFields(args: Record<string, unknown>): Remember
     files: normalizeStringList(args.files),
     ...(ttlDays !== undefined && { ttlDays }),
     ...(sourceObservationIds.length > 0 && { sourceObservationIds }),
+    ...(typeof args.supersedesMemoryId === "string" && args.supersedesMemoryId.trim() && { supersedesMemoryId: args.supersedesMemoryId.trim() }),
+    ...(typeof args.idempotencyKey === "string" && args.idempotencyKey.trim() && { idempotencyKey: args.idempotencyKey.trim() }),
   };
 }

@@ -1,7 +1,7 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type { Memory, Session } from "../types.js";
-import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
+import { KV, generateId, fingerprintId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
@@ -39,6 +39,8 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       sourceObservationIds?: string[];
       agentId?: string;
       project?: string;
+      supersedesMemoryId?: string;
+      idempotencyKey?: string;
     }) => {
       if (
         !data.content ||
@@ -85,7 +87,18 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ? data.agentId.trim().slice(0, 128)
           : getAgentId();
 
-      const { memory, supersededId, nearMatch } = await withKeyedLock("mem:remember", async () => {
+      if (data.idempotencyKey !== undefined && (typeof data.idempotencyKey !== "string" || !data.idempotencyKey.trim() || data.idempotencyKey.length > 200)) throw new Error("Invalid idempotencyKey");
+      const memoryId = data.idempotencyKey
+        ? fingerprintId("mem", JSON.stringify([project ?? null, callAgentId ?? null, data.idempotencyKey.trim()]))
+        : generateId("mem");
+      const { memory, supersededId, nearMatch, replayed = false } = await withKeyedLock("mem:remember", async () => {
+        if (data.idempotencyKey) {
+          const existing = await kv.get<Memory>(KV.memories, memoryId);
+          if (existing) {
+            if (existing.content !== data.content || existing.type !== memType || (data.supersedesMemoryId !== undefined && existing.parentId !== data.supersedesMemoryId)) throw new Error("idempotencyKey already used for another memory payload");
+            return { memory: existing, supersededId: undefined, nearMatch: undefined, replayed: true };
+          }
+        }
         // Candidate generation: query the BM25 index with the new content
         // and Jaccard-compare only the top hits, instead of walking the
         // full memory corpus on every save. The index receives every
@@ -125,12 +138,25 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         let supersededId: string | undefined;
         let supersededVersion = 1;
         let supersededMemory: Memory | undefined;
+        if (data.supersedesMemoryId !== undefined) {
+          if (typeof data.supersedesMemoryId !== "string" || !data.supersedesMemoryId.trim()) throw new Error("supersedesMemoryId must be a non-empty memory id");
+          const previous = await kv.get<Memory>(KV.memories, data.supersedesMemoryId.trim());
+          if (!previous || previous.isLatest === false ||
+              (previous.agentId || undefined) !== callAgentId ||
+              (previous.project || undefined) !== project) {
+            throw new Error("supersedesMemoryId must identify a current memory in the same project and agent scope");
+          }
+          supersededId = previous.id;
+          supersededVersion = previous.version ?? 1;
+          supersededMemory = previous;
+        }
         // Track the closest sub-threshold match: not similar enough to
         // supersede, but similar enough that the caller may want to
         // consolidate. Reported back as a hint; never acted on here.
         let nearMatch: { id: string; title: string; similarity: number } | undefined;
         const lowerContent = data.content.toLowerCase();
         for (const existing of candidateMemories) {
+          if (supersededMemory) break;
           if (existing.isLatest === false) continue;
           if (!sharesMemoryScope(existing, { project, agentId: callAgentId })) continue;
           const similarity = jaccardSimilarity(
@@ -152,7 +178,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         }
 
         const memory: Memory = {
-          id: generateId("mem"),
+          id: memoryId,
           createdAt: now,
           updatedAt: now,
           type: memType,
@@ -178,6 +204,8 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         const forgetAfter = typeof data.ttlDays === "number" && data.ttlDays > 0 ? ttlExpiry(data.ttlDays) : null;
         if (forgetAfter) memory.forgetAfter = forgetAfter;
 
+        // Persist the replacement before retiring the original. A failed save cannot retire it.
+        await kv.set(KV.memories, memory.id, memory);
         if (supersededMemory) {
           supersededMemory.isLatest = false;
           supersededMemory.updatedAt = supersededAt(supersededMemory.updatedAt, now);
@@ -191,7 +219,6 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           } catch {}
           vectorIndexRemove(supersededMemory.id);
         }
-        await kv.set(KV.memories, memory.id, memory);
 
         try {
           getSearchIndex().add(memoryToObservation(memory), "memory");
@@ -202,8 +229,10 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           });
         }
-        return { memory, supersededId, nearMatch };
+        return { memory, supersededId, nearMatch, replayed: false };
       });
+
+      if (replayed) return { success: true, memory, replayed: true };
 
       await vectorIndexAddGuarded(
         memory.id,
