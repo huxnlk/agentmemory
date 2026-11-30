@@ -153,6 +153,8 @@ export interface Memory {
   sourceObservationIds?: string[];
   consolidationKeys?: Record<string, string>;
   isLatest: boolean;
+  supersededBy?: string;
+  writeState?: { state: "pending" | "committed"; requestedTarget: string | null; recoveryKey?: string };
   forgetAfter?: string;
   imageRef?: string;
   imageData?: string;
