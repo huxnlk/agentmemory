@@ -29,6 +29,9 @@ export function memoryTitleFromContent(content: string): string {
 }
 
 async function commitSavedMemory(kv: StateKV, memory: Memory): Promise<Memory> {
+  // Profile generation shares mem:remember, so it cannot publish a stale
+  // derived cache between this invalidation and the version commit.
+  if (memory.project) await kv.delete(KV.profiles, memory.project);
   if (memory.parentId) {
     const previous = await kv.get<Memory>(KV.memories, memory.parentId);
     if (!previous || !sharesMemoryScope(previous, memory) ||
