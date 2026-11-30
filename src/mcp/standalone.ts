@@ -107,6 +107,8 @@ interface Validated {
   files?: string[];
   ttlDays?: number;
   sourceObservationIds?: string[];
+  supersedesMemoryId?: string;
+  idempotencyKey?: string;
   project?: string;
   agentId?: string;
   query?: string;
@@ -237,6 +239,8 @@ async function handleProxy(
           files: v.files,
           ...(v.ttlDays !== undefined && { ttlDays: v.ttlDays }),
           ...(v.sourceObservationIds !== undefined && { sourceObservationIds: v.sourceObservationIds }),
+          ...(v.supersedesMemoryId !== undefined && { supersedesMemoryId: v.supersedesMemoryId }),
+          ...(v.idempotencyKey !== undefined && { idempotencyKey: v.idempotencyKey }),
           ...(v.project !== undefined && { project: v.project }),
           ...(v.agentId !== undefined && { agentId: v.agentId }),
         }),
@@ -358,6 +362,7 @@ async function handleLocal(
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
   switch (v.tool) {
     case "memory_save": {
+      if (v.supersedesMemoryId || v.idempotencyKey) throw new Error("Explicit memory correction and idempotent admission require the remote AgentMemory server; local fallback cannot preserve shared history");
       const id = generateId("mem");
       const isoNow = new Date().toISOString();
       await kvInstance.set("mem:memories", id, {
