@@ -1,3 +1,4 @@
+import { isMemoryRecallable, isProfileRecallable } from "../state/memory-utils.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   CompressedObservation,
@@ -7,11 +8,12 @@ import type {
 } from "../types.js";
 import { KV } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import { logger } from "../logger.js";
 
 export function registerProfileFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::profile", 
-    async (data: { project: string; refresh?: boolean } | undefined) => {
+    async (data: { project: string; refresh?: boolean } | undefined) => withKeyedLock("mem:remember", async () => {
       if (!data || typeof data.project !== "string" || !data.project.trim()) {
         return { success: false, error: "project is required" };
       }
@@ -23,7 +25,7 @@ export function registerProfileFunction(sdk: IIIClient, kv: StateKV): void {
           .catch(() => null);
         if (cached) {
           const age = Date.now() - new Date(cached.updatedAt).getTime();
-          if (age < 3600_000) {
+          if (age < 3600_000 && isProfileRecallable(cached)) {
             const topFiles = cleanTopFiles(cached.topFiles || [], []);
             if (topFiles.length === (cached.topFiles || []).length) {
               return { profile: cached, cached: true };
@@ -94,8 +96,12 @@ export function registerProfileFunction(sdk: IIIClient, kv: StateKV): void {
 
       const memories = await collectAll<Memory>(kv, KV.memories)
         .catch(() => [] as Memory[]);
+      let recallUntil: string | undefined;
       for (const memory of memories) {
-        if (memory.project !== project || memory.isLatest === false) continue;
+        if (memory.project !== project || !isMemoryRecallable(memory)) continue;
+        if (memory.forgetAfter && (!recallUntil || Date.parse(memory.forgetAfter) < Date.parse(recallUntil))) {
+          recallUntil = memory.forgetAfter;
+        }
         for (const concept of memory.concepts || []) {
           conceptFreq.set(concept, (conceptFreq.get(concept) || 0) + 1);
         }
@@ -118,6 +124,8 @@ export function registerProfileFunction(sdk: IIIClient, kv: StateKV): void {
       const profile: ProjectProfile = {
         project,
         updatedAt: new Date().toISOString(),
+        memoryRecallVersion: 1,
+        ...(recallUntil ? { recallUntil } : {}),
         topConcepts,
         topFiles,
         conventions: extractConventions(topConcepts, topFiles),
@@ -135,7 +143,7 @@ export function registerProfileFunction(sdk: IIIClient, kv: StateKV): void {
         observations: totalObs,
       });
       return { profile, cached: false };
-    },
+    }),
   );
 }
 

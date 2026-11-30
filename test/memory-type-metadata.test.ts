@@ -50,19 +50,10 @@ function fixture(saved: Memory, legacy = false, failMemoryReads = false) {
 }
 
 describe("original memory type metadata", () => {
-  it("skips stored-memory reads when the search index already carries memoryType", async () => {
+  it("fails closed when compact search cannot verify the stored memory deadline", async () => {
     const f = fixture(memory("bug"), false, true);
-    const get = vi.spyOn(f.kv, "get");
-    const compact = await f.call({ query: "Synthetic", agentId: "*", targetLayer: "memory", includeLessons: false });
-    expect(compact.results[0]).toMatchObject({ obsId: f.saved.id, type: "decision", memoryType: "bug" });
-    expect(get).not.toHaveBeenCalledWith("mem:memories", f.saved.id);
-  });
-
-  it("keeps compact search working when a legacy index forces a stored-memory read that fails", async () => {
-    const f = fixture(memory("bug"), true, true);
-    const compact = await f.call({ query: "Synthetic", agentId: "*", targetLayer: "memory", includeLessons: false });
-    expect(compact.results[0]).toMatchObject({ obsId: f.saved.id, type: "decision" });
-    expect(compact.results[0]).not.toHaveProperty("memoryType");
+    await expect(f.call({ query: "Synthetic", agentId: "*", targetLayer: "memory", includeLessons: false }))
+      .rejects.toThrow("state read failed");
   });
 
   it.each(types)("preserves %s without changing the observation type or input", (type) => {
