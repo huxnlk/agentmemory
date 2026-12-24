@@ -1697,6 +1697,34 @@ export function registerApiTriggers(
     config: { api_path: "/agentmemory/enrich", http_method: "POST" },
   });
 
+  // Distinct endpoint so mixed versions can never downgrade to legacy remember.
+  sdk.registerFunction("api::scoped-project-v1", async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+    const authErr = checkAuth(req, secret);
+    if (authErr) return authErr;
+    const b = req.body;
+    if (!b || typeof b !== "object" || "agentId" in b || "ttlDays" in b ||
+        Object.keys(req.query_params ?? {}).length || getAgentId() !== undefined) {
+      return { status_code: 400, body: { error: "Project-only admission required" } };
+    }
+    if (b.probe === true) {
+      const body = await sdk.trigger({ function_id: "mem::scoped-project-v1", payload: { probe: true } });
+      return { status_code: 200, body };
+    }
+    if (b.projectOnly !== true || typeof b.project !== "string" || !b.project.trim() ||
+        typeof b.content !== "string" || !b.content.trim() || b.type !== "fact" ||
+        typeof b.idempotencyKey !== "string" || !b.idempotencyKey.trim() ||
+        (b.supersedesMemoryId !== undefined && (typeof b.supersedesMemoryId !== "string" ||
+          !/^mem_(?:[0-9a-f]{8,40}|[0-9a-z]+_[0-9a-f]{12})$/.test(b.supersedesMemoryId))) ||
+        rememberFieldsError(b)) return { status_code: 400, body: { error: "Invalid scoped admission" } };
+    const body = await sdk.trigger({ function_id: "mem::scoped-project-v1",
+      payload: { projectOnly: true, content: b.content, project: b.project, type: b.type, ...normalizeRememberFields(b) } });
+    // Preserve structured refusals through the proxy without claiming creation.
+    const refused = (body as { code?: unknown } | null)?.code === "TEMPORARY_TARGET_REFUSED";
+    return { status_code: refused ? 200 : 201, body };
+  });
+  sdk.registerTrigger({ type: "http", function_id: "api::scoped-project-v1",
+    config: { api_path: "/agentmemory/scoped-project-v1", http_method: "POST" } });
+
   sdk.registerFunction("api::remember",
     async (
       req: HttpRequest<{

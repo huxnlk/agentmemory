@@ -1127,11 +1127,10 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               observation: r.observation,
               layer: r.layer,
             }))
-          } catch (err) {
+          } catch {
             hybridRequest.candidateCount = undefined
-            logger.warn("hybrid ranking failed", {
-              error: err instanceof Error ? err.message : String(err),
-            })
+            // Provider errors may echo the query.
+            logger.warn("hybrid ranking failed")
             if (enriched.length > 0) break
             useHybridRanker = false
             results = idx.search(query, fetchLimit, targetLayer)
@@ -1210,6 +1209,24 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         hybridLimit = fetchLimit
       }
 
+      // Ranking, filtering and enrichment share request-local caches. Recheck
+      // only the selected memory hits after the last asynchronous batch.
+      const current = await Promise.all(enriched.map(async hit => {
+        if (hit.layer !== "memory") return null
+        const id = hit.observation.id
+        const cached = await loadMemory(id)
+        const fresh = await kv.get<Memory>(KV.memories, id)
+        return cached && fresh && fresh.id === id &&
+          cached.project === fresh.project && cached.agentId === fresh.agentId &&
+          cached.updatedAt === fresh.updatedAt && hit.observation.narrative === fresh.content
+          ? fresh : null
+      }))
+      const now = Date.now()
+      enriched = enriched.filter((hit, i) => {
+        const memory = current[i]
+        return hit.layer !== "memory" || (!!memory && isMemoryRecallable(memory, now))
+      })
+
       const response = buildRecallResponse(enriched, format as RecallFormat, tokenBudget)
       void recordAccessBatch(
         kv,
@@ -1217,7 +1234,6 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
       )
 
       logger.info('Search completed', {
-        query,
         results: response.results.length,
         hasProjectFilter: !!projectFilter,
         hasCwdFilter: !!cwdFilter,
