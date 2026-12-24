@@ -515,6 +515,16 @@ export async function handleToolCall(
   const handle = await resolveHandle();
   announceMode(handle);
 
+  if (toolName === "scoped_probe_v1" || toolName === "scoped_project_save_v1") {
+    if (handle.mode !== "proxy" || getAgentId() !== undefined ||
+        "agentId" in args || "ttlDays" in args) throw new Error("Project-only proxy required");
+    const result = await handle.call("/agentmemory/scoped-project-v1", {
+      method: "POST",
+      body: JSON.stringify(toolName === "scoped_probe_v1" ? { probe: true } : args),
+    });
+    return textResponse(result);
+  }
+
   if (!IMPLEMENTED_TOOLS.has(toolName)) {
     if (handle.mode === "proxy") {
       try {

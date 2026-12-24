@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type { Memory, Session } from "../types.js";
@@ -6,7 +7,7 @@ import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
-import { memoryToObservation, observationEmbedText, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
+import { isMemoryRecallable, memoryToObservation, observationEmbedText, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
 import { recordAudit } from "./audit.js";
@@ -28,22 +29,51 @@ export function memoryTitleFromContent(content: string): string {
   return safeSlice(content, 80);
 }
 
-async function commitSavedMemory(kv: StateKV, memory: Memory): Promise<Memory> {
-  // Profile generation shares mem:remember, so it cannot publish a stale
-  // derived cache between this invalidation and the version commit.
+// Scoped corrections have no retention contract. Never turn a temporary
+// target into a permanent decision, even if its deadline is still ahead.
+function requireScopedParent(parent: Memory | null | undefined, id: string,
+    scope: Pick<Memory, "project" | "agentId">, recoveringChild?: string): void {
+  const retiredByChild = recoveringChild !== undefined && parent?.isLatest === false &&
+    parent.supersededBy === recoveringChild;
+  if (!parent || parent.id !== id || parent.agentId !== scope.agentId ||
+      parent.project !== scope.project || parent.forgetAfter !== undefined ||
+      (parent.writeState && parent.writeState.state !== "committed") ||
+      (!retiredByChild && (parent.isLatest !== true || parent.supersededBy !== undefined ||
+        !isMemoryRecallable(parent)))) {
+    throw new Error("Scoped target unavailable or temporary; reconcile before retrying");
+  }
+}
+
+function requireScopedCurrent(memory: Memory): void {
+  if (memory.forgetAfter !== undefined || memory.isLatest !== true || memory.supersededBy !== undefined ||
+      memory.writeState?.state !== "committed" || !isMemoryRecallable(memory)) {
+    throw new Error("Scoped memory unavailable; reconcile before retrying");
+  }
+}
+
+async function commitSavedMemory(kv: StateKV, memory: Memory, validate?: (row: Memory, parent?: Memory | null) => void): Promise<Memory> {
+  const scoped = !!validate;
+  // Pending rows are deliberately invisible. Check their proposed published state.
+  const committed: Memory = { ...memory, isLatest: true,
+    writeState: { ...memory.writeState!, state: "committed" } };
+  if (scoped && memory.writeState?.state !== "pending") throw new Error("Expected staged receipt");
+  if (scoped) requireScopedCurrent(committed);
+  const previous = memory.parentId ? await kv.get<Memory>(KV.memories, memory.parentId) : null;
+  if (memory.parentId && (!previous || !sharesMemoryScope(previous, memory) ||
+      (previous.isLatest === false && previous.supersededBy !== memory.id))) {
+    throw new Error("Pending correction target changed; reconcile before retrying");
+  }
+  // Check both representations before invalidating even derived state.
+  validate?.(memory, previous);
+  validate?.(committed, previous);
   if (memory.project) await kv.delete(KV.profiles, memory.project);
-  if (memory.parentId) {
-    const previous = await kv.get<Memory>(KV.memories, memory.parentId);
-    if (!previous || !sharesMemoryScope(previous, memory) ||
-        (previous.isLatest === false && previous.supersededBy !== memory.id)) {
-      throw new Error("Pending correction target changed; reconcile before retrying");
-    }
+  if (previous) {
     await kv.set(KV.memories, previous.id, { ...previous, isLatest: false,
       supersededBy: memory.id, updatedAt: supersededAt(previous.updatedAt, memory.updatedAt) });
   }
-  const committed: Memory = { ...memory, isLatest: true,
-    writeState: { ...memory.writeState!, state: "committed" } };
+  if (scoped) requireScopedCurrent(committed);
   await kv.set(KV.memories, committed.id, committed);
+  if (scoped) requireScopedCurrent(committed);
   return committed;
 }
 
@@ -58,19 +88,19 @@ function indexSavedMemory(memory: Memory): void {
 }
 
 export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("mem::remember", 
-    async (data: {
+  const remember = async (data: {
       content: string;
       type?: string;
       concepts?: string[];
       files?: string[];
       ttlDays?: number;
       sourceObservationIds?: string[];
+      projectOnly?: true;
       agentId?: string;
       project?: string;
       supersedesMemoryId?: string;
       idempotencyKey?: string;
-    }) => {
+    }, explicitOnly: boolean) => {
       if (
         !data.content ||
         typeof data.content !== "string" ||
@@ -102,6 +132,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         ? (data.type as Memory["type"])
         : "fact";
 
+      if (explicitOnly) data = structuredClone(data);
       const now = new Date().toISOString();
       // Normalize project early so every subsequent comparison and storage
       // operation uses the same cleaned value. Raw data.project must not be
@@ -111,13 +142,24 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ? data.project.trim()
           : undefined;
 
-      const callAgentId =
+      const requireProjectOnly = () => {
+        if (explicitOnly && (data.projectOnly !== true || "agentId" in data ||
+            "ttlDays" in data || getAgentId() !== undefined)) {
+          throw new Error("Project-only admission required");
+        }
+      };
+      requireProjectOnly();
+      const callAgentId = explicitOnly ? undefined :
         typeof data.agentId === "string" && data.agentId.trim().length > 0
           ? data.agentId.trim().slice(0, 128)
           : getAgentId();
 
       if (data.supersedesMemoryId !== undefined && (typeof data.supersedesMemoryId !== "string" || !data.supersedesMemoryId.trim())) throw new Error("supersedesMemoryId must be a non-empty memory id");
       const requestedTarget = data.supersedesMemoryId?.trim() || null;
+      if (explicitOnly && (!project || !data.idempotencyKey ||
+          (requestedTarget && requestedTarget !== data.supersedesMemoryId))) {
+        throw new Error("Scoped admission requires project, key and exact target if supplied");
+      }
       // Legacy callers may omit a key. Only an interrupted identical request is
       // resumed; completed unkeyed saves retain their existing repeat semantics.
       const recoveryKey = fingerprintId("pending", JSON.stringify([project ?? null, callAgentId ?? null,
@@ -128,16 +170,57 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       const memoryId = data.idempotencyKey
         ? fingerprintId("mem", JSON.stringify([project ?? null, callAgentId ?? null, data.idempotencyKey.trim()]))
         : generateId("mem");
-      const { memory, supersededId, nearMatch, replayed = false } = await withKeyedLock("mem:remember", async () => {
+      // Snapshot request-derived fields independently of KV and of the staged row.
+      const concepts = explicitOnly ? [...(data.concepts ?? [])] : [];
+      if (explicitOnly && (project !== data.project || data.idempotencyKey !== data.idempotencyKey?.trim() ||
+          memType !== "fact" || (data.type !== undefined && data.type !== memType) ||
+          data.files?.length || data.sourceObservationIds?.length ||
+          concepts.some(value => typeof value !== "string") || requestedTarget === memoryId)) {
+        throw new Error("Invalid scoped request");
+      }
+      function validateReceipt(row: Memory, parent?: Memory | null, fresh = false) {
+        requireProjectOnly();
+        if (requestedTarget) requireScopedParent(parent, requestedTarget, {project}, memoryId);
+        const version = parent ? (parent.version ?? 1) + 1 : 1;
+        const recurrence = parent ? (parent.recurrence ?? 1) + 1 : undefined;
+        const stamp = fresh ? now : row.createdAt;
+        const pending = row.writeState?.state === "pending";
+        if (typeof stamp !== "string" || !Number.isFinite(Date.parse(stamp)) ||
+            new Date(stamp).toISOString() !== stamp ||
+            (parent && (![version, recurrence!].every(n => Number.isSafeInteger(n) && n >= 2))) ||
+            row.forgetAfter !== undefined || !isDeepStrictEqual(row, {
+              id: memoryId, project, content: data.content, type: memType,
+              title: memoryTitleFromContent(data.content), concepts, files: [], sessionIds: [],
+              sourceObservationIds: [], strength: 7, version,
+              ...(requestedTarget ? {parentId: requestedTarget, recurrence} : {}),
+              supersedes: requestedTarget ? [requestedTarget] : [],
+              createdAt: stamp, updatedAt: stamp, origin: {channel: "agent", capturedAt: stamp},
+              isLatest: !pending,
+              writeState: {state: pending ? "pending" : "committed", requestedTarget, recoveryKey},
+            })) throw new Error("Invalid scoped receipt; reconcile before retrying");
+      }
+      const validate = explicitOnly ? validateReceipt : undefined;
+      const admission = await withKeyedLock("mem:remember", async () => {
+        requireProjectOnly();
         if (data.idempotencyKey) {
           const existing = await kv.get<Memory>(KV.memories, memoryId);
           if (existing) {
+            if (explicitOnly) {
+              const parent = requestedTarget ? await kv.get<Memory>(KV.memories, requestedTarget) : null;
+              validateReceipt(existing, parent);
+              if (parent && existing.writeState?.state === "committed" &&
+                  (parent.isLatest !== false || parent.supersededBy !== memoryId)) {
+                throw new Error("Incomplete scoped lineage");
+              }
+            }
             if (!existing.writeState || existing.content !== data.content || existing.type !== memType || existing.writeState.requestedTarget !== requestedTarget) throw new Error("idempotencyKey already used for another memory payload");
             if (existing.writeState.state === "pending") {
-              const committed = await commitSavedMemory(kv, existing);
+              requireProjectOnly();
+              const committed = await commitSavedMemory(kv, existing, validate);
               indexSavedMemory(committed);
               return { memory: committed, supersededId: committed.parentId, nearMatch: undefined, replayed: false };
             }
+            if (explicitOnly) requireScopedCurrent(existing);
             indexSavedMemory(existing);
             return { memory: existing, supersededId: undefined, nearMatch: undefined, replayed: true };
           }
@@ -162,7 +245,8 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         const idx = getSearchIndex();
         let candidateMemories: Memory[];
         try {
-          if (isMemoryIndexReady() && idx.size > 0) {
+          if (explicitOnly) candidateMemories = [];
+          else if (isMemoryIndexReady() && idx.size > 0) {
             // 50 hits, not 20: the shared index also holds observations,
             // which occupy slots but never resolve to memories below. A
             // >0.7-Jaccard duplicate shares most tokens with the query so
@@ -194,6 +278,19 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         if (data.supersedesMemoryId !== undefined) {
           if (typeof data.supersedesMemoryId !== "string" || !data.supersedesMemoryId.trim()) throw new Error("supersedesMemoryId must be a non-empty memory id");
           const previous = await kv.get<Memory>(KV.memories, data.supersedesMemoryId.trim());
+          if (explicitOnly) {
+            const scope = { project, agentId: callAgentId };
+            // Only a fresh key can attest no effects. Never translate recovery
+            // errors or changes detected after staging into a refusal.
+            if (previous && typeof previous.forgetAfter === "string" &&
+                Number.isFinite(Date.parse(previous.forgetAfter))) {
+              // Check identity, ownership and current state independently of expiry.
+              requireScopedParent({ ...previous, forgetAfter: undefined }, data.supersedesMemoryId, scope);
+              return { success: false, code: "TEMPORARY_TARGET_REFUSED", phase: "precommit",
+                project, target: previous.id, idempotencyKey: data.idempotencyKey } as const;
+            }
+            requireScopedParent(previous, data.supersedesMemoryId, scope);
+          }
           if (!previous || previous.isLatest === false ||
               (previous.agentId || undefined) !== callAgentId ||
               (previous.project || undefined) !== project) {
@@ -209,7 +306,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         let nearMatch: { id: string; title: string; similarity: number } | undefined;
         const lowerContent = data.content.toLowerCase();
         for (const existing of candidateMemories) {
-          if (supersededMemory) break;
+          if (explicitOnly || supersededMemory) break;
           if (existing.isLatest === false) continue;
           if (!sharesMemoryScope(existing, { project, agentId: callAgentId })) continue;
           const similarity = jaccardSimilarity(
@@ -243,7 +340,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           strength: 7,
           version: supersededId ? supersededVersion + 1 : 1,
           ...(supersededMemory ? { recurrence: (supersededMemory.recurrence ?? 1) + 1 } : {}),
-          parentId: supersededId,
+          ...(!explicitOnly || supersededId ? {parentId: supersededId} : {}),
           supersedes: supersededId ? [supersededId] : [],
           sourceObservationIds: (data.sourceObservationIds || []).filter(
             (id): id is string => typeof id === "string" && id.length > 0,
@@ -259,8 +356,10 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         if (forgetAfter) memory.forgetAfter = forgetAfter;
 
         // A staged version is not searchable. The same admission id resumes either failed write after restart.
+        requireProjectOnly();
+        validate?.(memory, supersededMemory, true);
         await kv.set(KV.memories, memory.id, memory);
-        memory = await commitSavedMemory(kv, memory);
+        memory = await commitSavedMemory(kv, memory, validate);
 
         try {
           indexSavedMemory(memory);
@@ -273,6 +372,9 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         return { memory, supersededId, nearMatch, replayed: false };
       });
 
+      if ("code" in admission) return admission;
+      const { memory, supersededId, nearMatch, replayed } = admission;
+      if (explicitOnly) requireScopedCurrent(memory);
       if (replayed) return { success: true, memory, replayed: true };
 
       await vectorIndexAddGuarded(
@@ -308,6 +410,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         });
       }
 
+      if (explicitOnly) requireScopedCurrent(memory);
       logger.info("Memory saved", {
         memId: memory.id,
         type: memory.type,
@@ -327,8 +430,13 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
           : {}),
       };
-    },
-  );
+    };
+  sdk.registerFunction("mem::remember", (data: Parameters<typeof remember>[0]) => remember(data, false));
+  sdk.registerFunction("mem::scoped-project-v1", (data: Parameters<typeof remember>[0] | { probe: true }) =>
+    "probe" in data
+      ? Promise.resolve(data.probe === true && Object.keys(data).length === 1 && getAgentId() === undefined
+          ? { explicitOnly: 1, projectOnly: 1 } : { projectOnly: 0 })
+      : remember(data, true));
 
   sdk.registerFunction("mem::forget",
     async (data: {
